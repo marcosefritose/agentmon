@@ -9,9 +9,8 @@ A demo agent that simulates a deep research workflow:
 """
 
 import asyncio
+import os
 import random
-from datetime import datetime
-from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -117,11 +116,76 @@ class MockLLM:
         return response, meta
 
 
+class RealLLM:
+    """Real LLM client using OpenAI-compatible API."""
+
+    def __init__(self, model: str = "openai/gpt-4o-mini"):
+        self.model = model
+        self.total_tokens = 0
+        self.api_key = os.environ.get("OPENAI_API_KEY", "")
+        self.base_url = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
+
+    async def complete(self, prompt: str) -> tuple[str, dict]:
+        """Make a real LLM completion call."""
+        import httpx
+
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+
+        # Add HTTP-Referer for OpenRouter
+        if "openrouter" in self.base_url.lower():
+            headers["HTTP-Referer"] = "https://agentmon.dev"
+            headers["X-Title"] = "AgentMon"
+
+        payload = {
+            "model": self.model,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": 1024,
+            "temperature": 0.7,
+        }
+
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            response = await client.post(
+                f"{self.base_url}/chat/completions",
+                headers=headers,
+                json=payload,
+            )
+            response.raise_for_status()
+            data = response.json()
+
+        content = data["choices"][0]["message"]["content"]
+        usage = data.get("usage", {})
+        prompt_tokens = usage.get("prompt_tokens", 0)
+        completion_tokens = usage.get("completion_tokens", 0)
+        self.total_tokens += prompt_tokens + completion_tokens
+
+        meta = {
+            "model": self.model,
+            "tokens": prompt_tokens + completion_tokens,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+        }
+
+        return content, meta
+
+
+def _get_llm(model: str):
+    """Get appropriate LLM client based on environment."""
+    api_key = os.environ.get("OPENAI_API_KEY", "") or os.environ.get(
+        "OPENROUTER_API_KEY", ""
+    )
+    if api_key and not api_key.startswith("sk-your-"):
+        return RealLLM(model=model)
+    return MockLLM(model=f"{model}-mock")
+
+
 class DeepResearchAgent:
     """A demo deep research agent."""
 
-    def __init__(self):
-        self.llm = MockLLM()
+    def __init__(self, model: str = "openai/gpt-4o-mini"):
+        self.llm = _get_llm(model)
 
     async def search(self, query: str) -> list[Source]:
         """Search for sources (mock implementation)."""

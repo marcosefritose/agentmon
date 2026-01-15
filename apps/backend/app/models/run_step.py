@@ -35,7 +35,9 @@ class RunStep(Base):
         ForeignKey("run_steps.id", ondelete="SET NULL"), nullable=True
     )
     index: Mapped[int] = mapped_column(Integer, nullable=False)
-    kind: Mapped[StepKind] = mapped_column(Enum(StepKind), nullable=False)
+    kind: Mapped[StepKind] = mapped_column(
+        Enum(StepKind, values_callable=lambda x: [e.value for e in x]), nullable=False
+    )
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     started_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True

@@ -27,7 +27,11 @@ services:
       DATABASE_URL: postgresql+asyncpg://agentmon:agentmon_secret@postgres:5432/agentmon
       SECRET_KEY: your-super-secret-key-change-in-production
       CORS_ORIGINS: '["http://localhost:3000", "http://localhost:5173"]'
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+      BRAVE_API_KEY: ${BRAVE_API_KEY:-}
+      LOGFIRE_TOKEN: ${LOGFIRE_TOKEN:-}
     ports:
       - "8000:8000"
     depends_on:

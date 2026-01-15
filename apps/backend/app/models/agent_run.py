@@ -35,7 +35,9 @@ class AgentRun(Base):
         ForeignKey("agent_schemas.id", ondelete="SET NULL"), nullable=True
     )
     status: Mapped[RunStatus] = mapped_column(
-        Enum(RunStatus), nullable=False, default=RunStatus.QUEUED
+        Enum(RunStatus, values_callable=lambda x: [e.value for e in x]),
+        nullable=False,
+        default=RunStatus.QUEUED,
     )
     started_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True

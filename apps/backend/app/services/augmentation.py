@@ -11,18 +11,26 @@ from app.core.database import async_session_maker
 from app.models import AgentRun, AugmentedRun, RunStep, StepKind
 
 
-# Ontology mapping rules for the demo agent
+# Ontology mapping rules - agent-agnostic base rules
 ONTOLOGY_RULES = {
     "research": {
         "label": "Research",
         "description": "Information gathering and search",
-        "name_patterns": ["search", "fetch", "read", "browse", "query"],
+        "name_patterns": [
+            "search",
+            "fetch",
+            "read",
+            "browse",
+            "query",
+            "web_search",
+            "begin_research",
+        ],
         "kinds": [StepKind.TOOL_CALL],
     },
     "extraction": {
         "label": "Extraction",
         "description": "Evidence and note extraction",
-        "name_patterns": ["extract", "note", "evidence", "parse", "analyze"],
+        "name_patterns": ["extract", "note", "evidence", "parse", "analyze", "notes"],
         "kinds": [StepKind.LLM_CALL, StepKind.STATE_UPDATE],
     },
     "synthesis": {
@@ -35,8 +43,23 @@ ONTOLOGY_RULES = {
             "summarize",
             "conclude",
             "final",
+            "complete",
+            "report",
+            "write_final",
         ],
         "kinds": [StepKind.LLM_CALL, StepKind.FINAL],
+    },
+    "planning": {
+        "label": "Planning",
+        "description": "Research planning and supervision",
+        "name_patterns": [
+            "supervisor",
+            "plan",
+            "brief",
+            "write_research_brief",
+            "supervisor_planning",
+        ],
+        "kinds": [StepKind.LLM_CALL],
     },
 }
 
@@ -56,6 +79,8 @@ def map_step_to_ontology(step: RunStep) -> str | None:
         return "research"
     elif step.kind == StepKind.FINAL:
         return "synthesis"
+    elif step.kind == StepKind.STATE_UPDATE:
+        return "extraction"
 
     return None
 

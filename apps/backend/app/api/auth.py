@@ -20,8 +20,8 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 
 @router.post("/login", response_model=Token)
 async def login(
+    db: DbSession,
     form_data: OAuth2PasswordRequestForm = Depends(),
-    db: AsyncSession = Depends(DbSession.__wrapped__),
 ):
     """Authenticate user and return JWT token."""
     result = await db.execute(select(User).where(User.email == form_data.username))

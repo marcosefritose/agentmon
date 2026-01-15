@@ -1,4 +1,4 @@
-.PHONY: up down build migrate create-admin run-demo test lint format clean
+.PHONY: up down build migrate create-admin run-demo test lint format clean seed
 
 # Docker commands
 up:
@@ -35,6 +35,12 @@ create-admin:
 
 create-reviewer:
 	docker-compose exec backend python -m app.cli create-reviewer
+
+create-agent:
+	docker-compose exec backend python -m app.cli create-agent
+
+seed:
+	docker-compose exec backend python -m app.cli seed
 
 # Demo commands
 run-demo:

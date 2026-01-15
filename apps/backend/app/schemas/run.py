@@ -103,6 +103,33 @@ class RunListResponse(BaseModel):
     offset: int
 
 
+# Available models - fast, cheap, and stable
+AVAILABLE_MODELS = [
+    "openrouter/auto",  # OpenRouter auto-routing to fast OSS models
+    "openai/gpt-4o-mini",
+    "anthropic/claude-3-haiku",
+    "google/gemini-flash-1.5",
+]
+
+DEFAULT_MODEL = "openrouter/auto"
+
+
+class ExecuteRunRequest(BaseModel):
+    """Request body for executing an agent run."""
+
+    query: str
+    model: str = DEFAULT_MODEL
+    config: dict | None = None
+
+
+class ExecuteRunResponse(BaseModel):
+    """Response for execute run endpoint."""
+
+    run_id: UUID
+    status: RunStatus
+    message: str
+
+
 # Import here to avoid circular imports
 from app.schemas.feedback import FeedbackResponse
 

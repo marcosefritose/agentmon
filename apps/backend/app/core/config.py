@@ -23,8 +23,17 @@ class Settings(BaseSettings):
     # CORS
     cors_origins: List[str] = ["http://localhost:3000", "http://localhost:5173"]
 
-    # OpenAI (optional for augmentation)
+    # LLM Provider Configuration (optional for augmentation)
+    # OpenRouter (recommended - access to multiple models)
+    openrouter_api_key: str | None = None
+    # OpenAI (alternative)
     openai_api_key: str | None = None
+    openai_base_url: str | None = None
+
+    # Search API Configuration
+    # Brave Search API (recommended for web search)
+    # Get your API key at: https://brave.com/search/api/
+    brave_api_key: str | None = None
 
     # Augmentation settings
     summary_max_length: int = 500
