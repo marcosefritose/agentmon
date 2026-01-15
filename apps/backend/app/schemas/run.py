@@ -1,12 +1,21 @@
 """Run and Step schemas for API requests and responses."""
 
 from datetime import datetime
+from typing import Any
 from uuid import UUID
 
 from pydantic import BaseModel
 
 from app.models.agent_run import RunStatus
-from app.models.run_step import StepKind
+from app.models.run_step import StepKind, StepStatus
+
+
+class StepErrorSchema(BaseModel):
+    """Structured error information for a step."""
+
+    type: str
+    message: str
+    details: dict[str, Any] | None = None
 
 
 class RunStepBase(BaseModel):
@@ -14,6 +23,8 @@ class RunStepBase(BaseModel):
 
     kind: StepKind
     name: str
+    status: StepStatus = StepStatus.OK
+    error: StepErrorSchema | None = None
     input_preview: str | None = None
     output_preview: str | None = None
     state_snapshot: dict | None = None
@@ -31,6 +42,9 @@ class RunStepResponse(RunStepBase):
     started_at: datetime | None = None
     finished_at: datetime | None = None
     created_at: datetime
+    # Computed fields
+    phase: str | None = None  # Extracted from name prefix
+    duration_ms: int | None = None  # Computed from started_at/finished_at
     # Inline feedback summary
     feedback_count: int = 0
     avg_score: float | None = None

@@ -5,12 +5,32 @@ import enum
 import functools
 import hashlib
 import json
+import logging
 import uuid
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from datetime import datetime
 from typing import Any, Callable, TypeVar
 
 from pydantic import BaseModel
+
+from agentmon.step_contract import (
+    INPUT_PREVIEW_MAX_CHARS,
+    OUTPUT_PREVIEW_MAX_CHARS,
+    ErrorType,
+    StepError,
+    StepMeta,
+    StepStatus,
+    is_strict_mode,
+    is_valid_step_name,
+    truncate_preview,
+    validate_step_kind,
+    validate_step_name,
+    validate_step_status,
+)
+
+# Logger for SDK
+logger = logging.getLogger("agentmon")
 
 # Context variables for tracking current run
 _current_run_id: ContextVar[uuid.UUID | None] = ContextVar(
@@ -41,27 +61,25 @@ def _get_next_step_index() -> int:
     return current
 
 
-def _truncate(text: str | None, max_length: int = 1000) -> str | None:
+def _truncate(
+    text: str | None, max_length: int = OUTPUT_PREVIEW_MAX_CHARS
+) -> str | None:
     """Truncate text to max length."""
-    if text is None:
-        return None
-    if len(text) <= max_length:
-        return text
-    return text[:max_length] + "..."
+    return truncate_preview(text, max_length)
 
 
-def _to_preview(data: Any) -> str | None:
+def _to_preview(data: Any, max_length: int = OUTPUT_PREVIEW_MAX_CHARS) -> str | None:
     """Convert data to a preview string."""
     if data is None:
         return None
     if isinstance(data, str):
-        return _truncate(data)
+        return _truncate(data, max_length)
     if isinstance(data, BaseModel):
-        return _truncate(data.model_dump_json())
+        return _truncate(data.model_dump_json(), max_length)
     try:
-        return _truncate(json.dumps(data, default=str))
+        return _truncate(json.dumps(data, default=str), max_length)
     except Exception:
-        return _truncate(str(data))
+        return _truncate(str(data), max_length)
 
 
 def _compute_schema_hash(schema: dict) -> str:
@@ -230,7 +248,7 @@ async def _log_step_async(
 
 
 def log_step(
-    kind: StepKind,
+    kind: StepKind | str,
     name: str,
     input_data: Any = None,
     output_data: Any = None,
@@ -239,12 +257,33 @@ def log_step(
     meta: dict | None = None,
     raw: dict | None = None,
     parent_step_id: uuid.UUID | None = None,
+    status: StepStatus | str | None = None,
+    error: StepError | dict | None = None,
 ) -> uuid.UUID | None:
     """
     Log a step in the current run.
 
     This is a synchronous wrapper that queues the step for async logging.
     In an async context, it schedules the logging as a task.
+
+    Args:
+        kind: Step kind (llm_call, tool_call, state_update, final)
+        name: Canonical step name in dot notation (e.g., "research.search")
+        input_data: Input data for the step
+        output_data: Output data from the step
+        state_snapshot: State snapshot after the step
+        artifacts: Artifacts produced by the step
+        meta: Metadata (model, tokens, tool info, etc.)
+        raw: Raw data for debugging
+        parent_step_id: Parent step ID for nested steps
+        status: Step status (ok, error, skipped)
+        error: Structured error information if status is error
+
+    Returns:
+        Step ID if logged, None otherwise
+
+    Raises:
+        ValueError: If name is invalid and strict mode is enabled
     """
     run_id = _current_run_id.get()
     if run_id is None:
@@ -255,11 +294,43 @@ def log_step(
     if db_factory is None:
         return None
 
+    # Validate step name
+    strict = is_strict_mode()
+    try:
+        validated_name = validate_step_name(name, strict=strict)
+    except ValueError as e:
+        if strict:
+            raise
+        logger.warning(f"Invalid step name '{name}': {e}")
+        validated_name = "unknown.step"
+
+    # Validate kind
+    validated_kind = validate_step_kind(kind) if isinstance(kind, str) else kind
+
+    # Validate status
+    validated_status = validate_step_status(status)
+
+    # Convert error to dict if needed
+    error_dict = None
+    if error is not None:
+        if isinstance(error, StepError):
+            error_dict = error.to_dict()
+        elif isinstance(error, dict):
+            error_dict = error
+        else:
+            error_dict = {"type": "unknown_error", "message": str(error)}
+
+    # If error is set, status should be ERROR
+    if error_dict and validated_status == StepStatus.OK:
+        validated_status = StepStatus.ERROR
+
     # Store step data for batch commit
     step_data = {
         "run_id": run_id,
-        "kind": kind,
-        "name": name,
+        "kind": validated_kind,
+        "name": validated_name,
+        "status": validated_status,
+        "error": error_dict,
         "input_data": input_data,
         "output_data": output_data,
         "state_snapshot": state_snapshot,
@@ -281,6 +352,139 @@ def log_step(
 
 # Step queue for batch commits
 _step_queue: ContextVar[list | None] = ContextVar("step_queue", default=None)
+
+
+@asynccontextmanager
+async def step(
+    kind: StepKind | str,
+    name: str,
+    input_data: Any = None,
+    state_snapshot: dict | None = None,
+    artifacts: dict | None = None,
+    meta: dict | StepMeta | None = None,
+    raw: dict | None = None,
+    parent_step_id: uuid.UUID | None = None,
+):
+    """
+    Context manager for logging a step with automatic status and error handling.
+
+    Usage:
+        async with step(StepKind.TOOL_CALL, "research.search", input_data=query) as s:
+            result = await search(query)
+            s.set_output(result)
+            s.set_meta({"tool": {"name": "duckduckgo"}})
+
+    The step will automatically:
+        - Set status to OK if no exception is raised
+        - Set status to ERROR and capture error details if an exception is raised
+        - Log the step when exiting the context
+
+    Args:
+        kind: Step kind
+        name: Canonical step name
+        input_data: Input data for the step
+        state_snapshot: Initial state snapshot
+        artifacts: Artifacts produced by the step
+        meta: Metadata (can be StepMeta or dict)
+        raw: Raw data for debugging
+        parent_step_id: Parent step ID for nested steps
+
+    Yields:
+        StepContext object with set_output, set_meta, set_error methods
+    """
+
+    class StepContext:
+        def __init__(self):
+            self.output_data: Any = None
+            self.error: StepError | None = None
+            self.status: StepStatus = StepStatus.OK
+            self._meta = meta
+            self._state_snapshot = state_snapshot
+            self._artifacts = artifacts
+
+        def set_output(self, data: Any) -> None:
+            """Set the output data for this step."""
+            self.output_data = data
+
+        def set_meta(self, meta_update: dict | StepMeta) -> None:
+            """Update the metadata for this step."""
+            if isinstance(meta_update, StepMeta):
+                meta_update = meta_update.to_dict()
+            if self._meta is None:
+                self._meta = meta_update
+            elif isinstance(self._meta, StepMeta):
+                self._meta = {**self._meta.to_dict(), **meta_update}
+            else:
+                self._meta = {**self._meta, **meta_update}
+
+        def set_state(self, state: dict) -> None:
+            """Update the state snapshot."""
+            self._state_snapshot = state
+
+        def set_artifacts(self, artifacts: dict) -> None:
+            """Update the artifacts."""
+            self._artifacts = artifacts
+
+        def set_error(
+            self, error_type: str, message: str, details: dict | None = None
+        ) -> None:
+            """Set an error for this step."""
+            self.error = StepError(type=error_type, message=message, details=details)
+            self.status = StepStatus.ERROR
+
+        def skip(self, reason: str = "") -> None:
+            """Mark this step as skipped."""
+            self.status = StepStatus.SKIPPED
+            if reason:
+                self.output_data = reason
+
+    ctx = StepContext()
+    start_time = datetime.utcnow()
+
+    try:
+        yield ctx
+    except Exception as e:
+        # Capture exception as error
+        error_type = ErrorType.UNKNOWN_ERROR
+        if "timeout" in str(e).lower():
+            error_type = ErrorType.TIMEOUT_ERROR
+        elif "rate limit" in str(e).lower():
+            error_type = ErrorType.RATE_LIMIT_ERROR
+        elif "network" in str(e).lower() or "connection" in str(e).lower():
+            error_type = ErrorType.NETWORK_ERROR
+
+        ctx.error = StepError.from_exception(e, error_type)
+        ctx.status = StepStatus.ERROR
+        raise
+    finally:
+        # Calculate duration
+        end_time = datetime.utcnow()
+        duration_ms = int((end_time - start_time).total_seconds() * 1000)
+
+        # Build final meta with duration
+        final_meta = ctx._meta
+        if isinstance(final_meta, StepMeta):
+            final_meta.duration_ms = duration_ms
+            final_meta = final_meta.to_dict()
+        elif final_meta is None:
+            final_meta = {"duration_ms": duration_ms}
+        else:
+            final_meta = {**final_meta, "duration_ms": duration_ms}
+
+        # Log the step
+        log_step(
+            kind=kind,
+            name=name,
+            input_data=input_data,
+            output_data=ctx.output_data,
+            state_snapshot=ctx._state_snapshot,
+            artifacts=ctx._artifacts,
+            meta=final_meta,
+            raw=raw,
+            parent_step_id=parent_step_id,
+            status=ctx.status,
+            error=ctx.error,
+        )
 
 
 F = TypeVar("F", bound=Callable)
@@ -366,15 +570,29 @@ def trace_run(
                         step_queue = _step_queue.get() or []
                         try:
                             from app.models import RunStep
-                            from app.models.run_step import StepKind as ModelStepKind
+                            from app.models.run_step import (
+                                StepKind as ModelStepKind,
+                                StepStatus as ModelStepStatus,
+                            )
 
                             for step_data in step_queue:
+                                # Convert status
+                                model_status = ModelStepStatus.OK
+                                if "status" in step_data and step_data["status"]:
+                                    model_status = ModelStepStatus(
+                                        step_data["status"].value
+                                        if hasattr(step_data["status"], "value")
+                                        else step_data["status"]
+                                    )
+
                                 step = RunStep(
                                     run_id=step_data["run_id"],
                                     parent_step_id=step_data["parent_step_id"],
                                     index=step_data["index"],
                                     kind=ModelStepKind(step_data["kind"].value),
                                     name=step_data["name"],
+                                    status=model_status,
+                                    error=step_data.get("error"),
                                     started_at=step_data["timestamp"],
                                     finished_at=datetime.utcnow(),
                                     input_preview=_to_preview(step_data["input_data"]),

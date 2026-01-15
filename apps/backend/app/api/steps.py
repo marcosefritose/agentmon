@@ -46,6 +46,14 @@ async def get_step(
         for f in step.feedbacks
     ]
 
+    # Extract phase from step name
+    phase = step.name.split(".")[0] if "." in step.name else None
+
+    # Compute duration in milliseconds
+    duration_ms = None
+    if step.started_at and step.finished_at:
+        duration_ms = int((step.finished_at - step.started_at).total_seconds() * 1000)
+
     return RunStepDetailResponse(
         id=step.id,
         run_id=step.run_id,
@@ -53,6 +61,8 @@ async def get_step(
         index=step.index,
         kind=step.kind,
         name=step.name,
+        status=step.status,
+        error=step.error,
         input_preview=step.input_preview,
         output_preview=step.output_preview,
         state_snapshot=step.state_snapshot,
@@ -62,6 +72,8 @@ async def get_step(
         started_at=step.started_at,
         finished_at=step.finished_at,
         created_at=step.created_at,
+        phase=phase,
+        duration_ms=duration_ms,
         feedback_count=len(feedbacks),
         avg_score=(
             sum(f["score"] for f in feedbacks) / len(feedbacks) if feedbacks else None

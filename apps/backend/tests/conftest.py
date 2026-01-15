@@ -1,12 +1,21 @@
 """Pytest configuration and fixtures."""
 
 import asyncio
+import sys
+from pathlib import Path
 from typing import AsyncGenerator, Generator
 
 import pytest
 import pytest_asyncio
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+# Add agentmon SDK to path for testing
+AGENTMON_SDK_PATH = (
+    Path(__file__).parent.parent.parent.parent / "packages" / "agentmon" / "src"
+)
+if str(AGENTMON_SDK_PATH) not in sys.path:
+    sys.path.insert(0, str(AGENTMON_SDK_PATH))
 
 from app.core.database import get_db
 from app.core.security import get_password_hash

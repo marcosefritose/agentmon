@@ -20,6 +20,14 @@ class StepKind(str, enum.Enum):
     FINAL = "final"
 
 
+class StepStatus(str, enum.Enum):
+    """Status of a step execution."""
+
+    OK = "ok"
+    ERROR = "error"
+    SKIPPED = "skipped"
+
+
 class RunStep(Base):
     """A single step within an agent run."""
 
@@ -39,6 +47,13 @@ class RunStep(Base):
         Enum(StepKind, values_callable=lambda x: [e.value for e in x]), nullable=False
     )
     name: Mapped[str] = mapped_column(String(255), nullable=False)
+    status: Mapped[StepStatus] = mapped_column(
+        Enum(StepStatus, values_callable=lambda x: [e.value for e in x]),
+        nullable=False,
+        default=StepStatus.OK,
+        server_default="ok",
+    )
+    error: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )

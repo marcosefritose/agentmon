@@ -4,11 +4,21 @@ import pytest
 from datetime import datetime
 from uuid import uuid4
 
-from app.models import Agent, AgentRun, AugmentedRun, RunStep, RunStatus, StepKind
+from app.models import (
+    Agent,
+    AgentRun,
+    AugmentedRun,
+    RunStep,
+    RunStatus,
+    StepKind,
+    StepStatus,
+)
 from app.services.augmentation import (
     generate_run_summary,
     generate_step_summary,
     map_step_to_ontology,
+    get_phase_from_step_name,
+    generate_step_normalized,
 )
 
 
@@ -16,7 +26,13 @@ class MockStep:
     """Mock step for testing."""
 
     def __init__(
-        self, name: str, kind: StepKind, output_preview: str = "", meta: dict = None
+        self,
+        name: str,
+        kind: StepKind,
+        output_preview: str = "",
+        meta: dict = None,
+        status: StepStatus = StepStatus.OK,
+        error: dict = None,
     ):
         self.id = uuid4()
         self.name = name
@@ -24,6 +40,8 @@ class MockStep:
         self.input_preview = "test input"
         self.output_preview = output_preview
         self.meta = meta or {}
+        self.status = status
+        self.error = error
 
 
 class MockRun:
@@ -37,66 +55,148 @@ class MockRun:
         self.error = None
 
 
-def test_map_step_to_ontology_search():
-    """Test ontology mapping for search-related steps."""
-    step = MockStep("search_web", StepKind.TOOL_CALL)
+# ============================================================================
+# Phase extraction tests
+# ============================================================================
+
+
+def test_get_phase_from_step_name_canonical():
+    """Test phase extraction from canonical step names."""
+    assert get_phase_from_step_name("research.search") == "research"
+    assert get_phase_from_step_name("extraction.extract_notes") == "extraction"
+    assert get_phase_from_step_name("synthesis.compose") == "synthesis"
+    assert get_phase_from_step_name("init.state") == "init"
+    assert get_phase_from_step_name("final.answer") == "final"
+
+
+def test_get_phase_from_step_name_legacy():
+    """Test phase extraction from legacy step names without dots."""
+    # Legacy names should return the full name as phase
+    assert get_phase_from_step_name("search_web") == "search_web"
+    assert get_phase_from_step_name("complete") == "complete"
+
+
+# ============================================================================
+# Ontology mapping tests (prefix-based)
+# ============================================================================
+
+
+def test_map_step_to_ontology_research_prefix():
+    """Test ontology mapping for research-prefixed steps."""
+    step = MockStep("research.search", StepKind.TOOL_CALL)
     category = map_step_to_ontology(step)
     assert category == "research"
 
 
-def test_map_step_to_ontology_fetch():
-    """Test ontology mapping for fetch steps."""
-    step = MockStep("fetch_url", StepKind.TOOL_CALL)
+def test_map_step_to_ontology_research_fetch():
+    """Test ontology mapping for research.fetch steps."""
+    step = MockStep("research.fetch", StepKind.TOOL_CALL)
     category = map_step_to_ontology(step)
     assert category == "research"
 
 
-def test_map_step_to_ontology_extract():
-    """Test ontology mapping for extraction steps."""
-    step = MockStep("extract_notes", StepKind.LLM_CALL)
+def test_map_step_to_ontology_extraction_prefix():
+    """Test ontology mapping for extraction-prefixed steps."""
+    step = MockStep("extraction.extract_notes", StepKind.LLM_CALL)
     category = map_step_to_ontology(step)
     assert category == "extraction"
 
 
-def test_map_step_to_ontology_synthesize():
-    """Test ontology mapping for synthesis steps."""
-    step = MockStep("synthesize_draft", StepKind.LLM_CALL)
+def test_map_step_to_ontology_synthesis_prefix():
+    """Test ontology mapping for synthesis-prefixed steps."""
+    step = MockStep("synthesis.compose", StepKind.LLM_CALL)
     category = map_step_to_ontology(step)
     assert category == "synthesis"
 
 
-def test_map_step_to_ontology_final():
-    """Test ontology mapping for final steps."""
-    step = MockStep("complete", StepKind.FINAL)
+def test_map_step_to_ontology_final_prefix():
+    """Test ontology mapping for final-prefixed steps."""
+    step = MockStep("final.answer", StepKind.FINAL)
     category = map_step_to_ontology(step)
-    assert category == "synthesis"
+    assert category == "final"
 
 
-def test_map_step_to_ontology_default_tool():
-    """Test default ontology mapping for tool calls."""
-    step = MockStep("unknown_tool", StepKind.TOOL_CALL)
+def test_map_step_to_ontology_init_prefix():
+    """Test ontology mapping for init-prefixed steps."""
+    step = MockStep("init.state", StepKind.STATE_INIT)
     category = map_step_to_ontology(step)
-    assert category == "research"
+    assert category == "init"
+
+
+def test_map_step_to_ontology_planning_prefix():
+    """Test ontology mapping for planning-prefixed steps."""
+    step = MockStep("planning.brief", StepKind.LLM_CALL)
+    category = map_step_to_ontology(step)
+    assert category == "planning"
+
+
+def test_map_step_to_ontology_unknown_prefix():
+    """Test default ontology mapping for unknown prefix."""
+    step = MockStep("unknown.action", StepKind.TOOL_CALL)
+    category = map_step_to_ontology(step)
+    assert category == "other"
+
+
+# ============================================================================
+# Step normalized tests
+# ============================================================================
+
+
+def test_generate_step_normalized_basic():
+    """Test generating normalized step info."""
+    steps = [
+        MockStep("research.search", StepKind.TOOL_CALL),
+        MockStep("research.fetch", StepKind.TOOL_CALL),
+        MockStep("extraction.extract_notes", StepKind.LLM_CALL),
+    ]
+
+    normalized = generate_step_normalized(steps)
+
+    assert "research.search" in normalized
+    assert normalized["research.search"]["phase"] == "research"
+    assert normalized["research.search"]["category"] == "research"
+    assert normalized["research.search"]["count"] == 1
+
+
+def test_generate_step_normalized_with_errors():
+    """Test normalized step info includes error counts."""
+    steps = [
+        MockStep("research.search", StepKind.TOOL_CALL, status=StepStatus.OK),
+        MockStep(
+            "research.search",
+            StepKind.TOOL_CALL,
+            status=StepStatus.ERROR,
+            error={"type": "timeout", "message": "Timeout"},
+        ),
+        MockStep("research.search", StepKind.TOOL_CALL, status=StepStatus.OK),
+    ]
+
+    normalized = generate_step_normalized(steps)
+
+    assert normalized["research.search"]["count"] == 3
+    assert normalized["research.search"]["error_count"] == 1
 
 
 def test_generate_step_summary_basic():
     """Test basic step summary generation."""
-    step = MockStep("search_web", StepKind.TOOL_CALL, output_preview="Found 3 results")
+    step = MockStep(
+        "research.search", StepKind.TOOL_CALL, output_preview="Found 3 results"
+    )
     summary = generate_step_summary(step)
-    assert "Tool: search_web" in summary
+    assert "Tool: research.search" in summary
     assert "Output:" in summary
 
 
 def test_generate_step_summary_with_meta():
     """Test step summary with meta information."""
     step = MockStep(
-        "synthesize",
+        "synthesis.compose",
         StepKind.LLM_CALL,
         output_preview="Generated answer",
         meta={"model": "gpt-4", "tokens": 500},
     )
     summary = generate_step_summary(step)
-    assert "LLM call: synthesize" in summary
+    assert "LLM call: synthesis.compose" in summary
     assert "Model: gpt-4" in summary
     assert "Tokens: 500" in summary
 
@@ -112,11 +212,11 @@ def test_generate_step_summary_truncation():
 def test_generate_run_summary():
     """Test run summary generation."""
     steps = [
-        MockStep("search", StepKind.TOOL_CALL),
-        MockStep("fetch", StepKind.TOOL_CALL),
-        MockStep("extract", StepKind.LLM_CALL),
-        MockStep("synthesize", StepKind.LLM_CALL),
-        MockStep("complete", StepKind.FINAL),
+        MockStep("research.search", StepKind.TOOL_CALL),
+        MockStep("research.fetch", StepKind.TOOL_CALL),
+        MockStep("extraction.extract_notes", StepKind.LLM_CALL),
+        MockStep("synthesis.compose", StepKind.LLM_CALL),
+        MockStep("final.answer", StepKind.FINAL),
     ]
     run = MockRun()
 

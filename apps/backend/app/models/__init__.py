@@ -6,7 +6,7 @@ from app.models.agent_schema import AgentSchema
 from app.models.augmented_run import AugmentedRun
 from app.models.base import Base, TimestampMixin
 from app.models.feedback import Feedback
-from app.models.run_step import RunStep, StepKind
+from app.models.run_step import RunStep, StepKind, StepStatus
 from app.models.user import User, UserRole
 
 __all__ = [
@@ -20,6 +20,7 @@ __all__ = [
     "RunStatus",
     "RunStep",
     "StepKind",
+    "StepStatus",
     "AugmentedRun",
     "Feedback",
 ]

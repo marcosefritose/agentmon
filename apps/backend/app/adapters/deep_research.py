@@ -16,6 +16,11 @@ from the GitHub repo), we use that. Otherwise, we fall back to our demo implemen
 Search Providers:
 - Brave Search API (recommended) - set BRAVE_API_KEY environment variable
 - Mock search (fallback for testing/development)
+
+Step Contract:
+- All steps use canonical names from app.agent_steps.pydantic_deep_research_agent
+- Names follow the pattern: <phase>.<action>[.<detail>]
+- Examples: research.search, extraction.extract_notes, final.answer
 """
 
 import os
@@ -28,6 +33,7 @@ from pydantic import BaseModel
 
 from app.adapters.search import search_web
 from app.adapters.web_fetch import fetch_url_content
+from app.models.run_step import StepStatus
 
 
 # OpenRouter base URL for API compatibility
@@ -150,6 +156,7 @@ class DeepResearchAdapter:
         self.db_session_factory = db_session_factory
         self._run_id: UUID | None = None
         self._step_index: int = 0
+        self._step_start_time: datetime | None = None
 
     async def _log_step(
         self,
@@ -161,18 +168,48 @@ class DeepResearchAdapter:
         state_snapshot: dict | None = None,
         artifacts: dict | None = None,
         meta: dict | None = None,
+        status: StepStatus = StepStatus.OK,
+        error: dict | None = None,
+        started_at: datetime | None = None,
     ) -> None:
-        """Log a step to the database."""
+        """Log a step to the database.
+
+        Args:
+            db: Database session
+            kind: Step kind (llm_call, tool_call, state_update, final)
+            name: Canonical step name in dot notation
+            input_data: Input data for the step
+            output_data: Output data from the step
+            state_snapshot: State snapshot after the step
+            artifacts: Artifacts produced by the step
+            meta: Metadata (model, tokens, tool info, etc.)
+            status: Step status (ok, error, skipped)
+            error: Structured error information if status is error
+            started_at: When the step started (defaults to now)
+        """
         from app.models import RunStep
         from app.models.run_step import StepKind as ModelStepKind
+
+        now = datetime.utcnow()
+        start = started_at or self._step_start_time or now
+
+        # Calculate duration
+        duration_ms = int((now - start).total_seconds() * 1000)
+
+        # Merge duration into meta
+        if meta is None:
+            meta = {}
+        meta["duration_ms"] = duration_ms
 
         step = RunStep(
             run_id=self._run_id,
             index=self._step_index,
             kind=ModelStepKind(kind),
             name=name,
-            started_at=datetime.utcnow(),
-            finished_at=datetime.utcnow(),
+            status=status,
+            error=error,
+            started_at=start,
+            finished_at=now,
             input_preview=_truncate(str(input_data)) if input_data else None,
             output_preview=_truncate(str(output_data)) if output_data else None,
             state_snapshot=state_snapshot,
@@ -182,6 +219,12 @@ class DeepResearchAdapter:
         db.add(step)
         await db.flush()
         self._step_index += 1
+        self._step_start_time = None
+
+    def _start_step(self) -> datetime:
+        """Mark the start of a step and return the start time."""
+        self._step_start_time = datetime.utcnow()
+        return self._step_start_time
 
     async def run(
         self,
@@ -250,11 +293,11 @@ class DeepResearchAdapter:
         state = ResearchState()
         state.max_research_iterations = max_iterations
 
-        # Log initial state
+        # Log initial state with canonical name
         await self._log_step(
             db,
             kind="state_update",
-            name="initialize",
+            name="init.state",
             input_data={"query": query, "max_iterations": max_iterations},
             state_snapshot=_serialize_state(state),
         )
@@ -270,13 +313,14 @@ class DeepResearchAdapter:
             )
         )
 
-        # Log start
+        # Log start with canonical name
+        self._start_step()
         await self._log_step(
             db,
             kind="tool_call",
-            name="begin_research",
+            name="init.begin",
             input_data={"query": query},
-            meta={"phase": "initialization"},
+            meta={"tool": {"name": "graph_init"}},
         )
         await db.commit()
 
@@ -290,21 +334,22 @@ class DeepResearchAdapter:
             while not isinstance(node, End):
                 current_node = node
                 node_name = type(current_node).__name__
+                self._start_step()
 
-                # Log node entry
+                # Log node entry with canonical names
                 if node_name == "WriteResearchBrief":
                     await self._log_step(
                         db,
                         kind="llm_call",
-                        name="write_research_brief",
+                        name="planning.brief",
                         input_data={"original_prompt": state.original_prompt},
-                        meta={"phase": "briefing"},
+                        meta={"model": model},
                     )
                 elif node_name == "Supervisor":
                     await self._log_step(
                         db,
                         kind="llm_call",
-                        name="supervisor_planning",
+                        name="planning.supervisor",
                         input_data={
                             "iteration": state.current_research_iterations,
                             "has_results": bool(
@@ -312,40 +357,53 @@ class DeepResearchAdapter:
                             ),
                         },
                         state_snapshot=_serialize_state(state),
-                        meta={"phase": "planning"},
+                        meta={"model": model},
                     )
                 elif node_name == "Researcher":
                     topics = getattr(current_node, "research_topics", [])
                     await self._log_step(
                         db,
                         kind="tool_call",
-                        name="web_search",
+                        name="research.search",
                         input_data={
                             "topics": (
                                 [t.research_topic for t in topics] if topics else []
                             )
                         },
-                        meta={"phase": "research", "tool": "duckduckgo"},
+                        meta={"tool": {"name": "web_search", "provider": "duckduckgo"}},
                     )
                 elif node_name == "FinalReport":
                     await self._log_step(
                         db,
                         kind="llm_call",
-                        name="write_final_report",
+                        name="synthesis.report",
                         input_data={"summary_length": len(state.running_summary)},
-                        meta={"phase": "synthesis"},
+                        meta={"model": model},
                     )
 
                 await db.commit()
 
                 # Execute the node
+                self._start_step()
                 node = await run.next(current_node)
+
+                # Map node to canonical state update name
+                state_name_map = {
+                    "beginresearch": "init.state",
+                    "writeresearchbrief": "planning.state",
+                    "supervisor": "planning.state",
+                    "researcher": "research.state",
+                    "finalreport": "synthesis.state",
+                }
+                state_step_name = state_name_map.get(
+                    node_name.lower(), f"research.state"
+                )
 
                 # Log state update after node execution
                 await self._log_step(
                     db,
                     kind="state_update",
-                    name=f"after_{node_name.lower()}",
+                    name=state_step_name,
                     output_data={
                         "research_brief": _truncate(state.research_brief, 500),
                         "running_summary_length": len(state.running_summary),
@@ -358,11 +416,11 @@ class DeepResearchAdapter:
             # Get final result
             result = run.result.output
 
-        # Log final step
+        # Log final step with canonical name
         await self._log_step(
             db,
             kind="final",
-            name="complete",
+            name="final.answer",
             input_data={"query": query},
             output_data=_truncate(result, 3000),
             state_snapshot=_serialize_state(state),
@@ -403,17 +461,19 @@ class DeepResearchAdapter:
         agent = DeepResearchAgent(model=model)
         state = ResearchState(query=query)
 
-        # Log initial state
+        # Log initial state with canonical name
+        self._start_step()
         await self._log_step(
             db,
             kind="state_update",
-            name="initialize",
+            name="init.state",
             input_data={"query": query},
             state_snapshot=state.model_dump(),
         )
         await db.commit()
 
         # Step 1: Search using configured provider (Brave or mock)
+        self._start_step()
         search_results, search_meta = await search_web(
             query=query,
             num_results=num_search_results,
@@ -423,10 +483,16 @@ class DeepResearchAdapter:
         await self._log_step(
             db,
             kind="tool_call",
-            name="search_web",
+            name="research.search",
             input_data={"query": query, "num_results": num_search_results},
             output_data={"results_count": len(search_results)},
-            meta={"tool": f"{search_meta['provider']}_search", **search_meta},
+            meta={
+                "tool": {
+                    "name": "web_search",
+                    "provider": search_meta.get("provider", "unknown"),
+                },
+                "http": {"status_code": 200} if search_results else {},
+            },
         )
         await db.commit()
 
@@ -439,7 +505,7 @@ class DeepResearchAdapter:
         await self._log_step(
             db,
             kind="state_update",
-            name="search_results",
+            name="research.state",
             output_data={"sources_count": len(sources)},
             state_snapshot=state.model_dump(),
             artifacts={"sources": [s.model_dump() for s in sources]},
@@ -449,85 +515,132 @@ class DeepResearchAdapter:
         # Step 2 & 3: Fetch and extract for each source
         for source in sources:
             # Fetch real content from URL
+            self._start_step()
             content, fetch_meta = await fetch_url_content(source.url)
+
+            fetch_success = fetch_meta.get("success", False)
+            fetch_status = StepStatus.OK if fetch_success else StepStatus.ERROR
+            fetch_error = None
+            if not fetch_success:
+                fetch_error = {
+                    "type": "tool_error",
+                    "message": fetch_meta.get("error", "Failed to fetch URL"),
+                    "details": {"url": source.url},
+                }
 
             await self._log_step(
                 db,
                 kind="tool_call",
-                name="fetch_url",
+                name="research.fetch",
                 input_data={"url": source.url},
                 output_data={
-                    "success": fetch_meta.get("success", False),
+                    "success": fetch_success,
                     "content_length": fetch_meta.get("content_length", 0),
                 },
-                meta={"tool": "http_fetch", **fetch_meta},
+                meta={
+                    "tool": {"name": "http_fetch"},
+                    "http": {
+                        "url": source.url,
+                        "status_code": fetch_meta.get("status_code", 0),
+                    },
+                    "bytes": fetch_meta.get("content_length", 0),
+                },
+                status=fetch_status,
+                error=fetch_error,
             )
             await db.commit()
 
             # Skip if fetch failed
-            if not content or not fetch_meta.get("success"):
+            if not content or not fetch_success:
                 state.notes.append(
                     f"[Failed to fetch content from {source.url}: "
                     f"{fetch_meta.get('error', 'Unknown error')}]"
                 )
                 continue
 
-            notes, llm_meta = await agent.extract_notes(content, query)
+            self._start_step()
+            try:
+                notes, llm_meta = await agent.extract_notes(content, query)
 
-            await self._log_step(
-                db,
-                kind="llm_call",
-                name="extract_notes",
-                input_data={"content_length": len(content), "query": query},
-                output_data=notes,
-                meta=llm_meta,
-            )
-            await db.commit()
-
-            state.notes.append(notes)
+                await self._log_step(
+                    db,
+                    kind="llm_call",
+                    name="extraction.extract_notes",
+                    input_data={"content_length": len(content), "query": query},
+                    output_data=notes,
+                    meta={
+                        "model": llm_meta.get("model", model),
+                        "tokens": llm_meta.get("tokens"),
+                    },
+                )
+                await db.commit()
+                state.notes.append(notes)
+            except Exception as e:
+                await self._log_step(
+                    db,
+                    kind="llm_call",
+                    name="extraction.extract_notes",
+                    input_data={"content_length": len(content), "query": query},
+                    status=StepStatus.ERROR,
+                    error={
+                        "type": "llm_error",
+                        "message": str(e),
+                        "details": {"source_url": source.url},
+                    },
+                )
+                await db.commit()
+                # Continue with other sources
 
         await self._log_step(
             db,
             kind="state_update",
-            name="notes_collected",
+            name="extraction.state",
             output_data={"notes_count": len(state.notes)},
             state_snapshot=state.model_dump(),
         )
         await db.commit()
 
         # Step 4: Synthesize
+        self._start_step()
         draft, meta = await agent.synthesize_draft(state.notes, query)
         state.draft_answer = draft
 
         await self._log_step(
             db,
             kind="llm_call",
-            name="synthesize_draft",
+            name="synthesis.compose",
             input_data={"notes_count": len(state.notes)},
             output_data=draft,
-            meta=meta,
+            meta={
+                "model": meta.get("model", model),
+                "tokens": meta.get("tokens"),
+            },
         )
         await db.commit()
 
         # Step 5: Finalize
+        self._start_step()
         final_answer, meta = await agent.finalize_answer(draft, query)
         state.final_answer = final_answer
 
         await self._log_step(
             db,
             kind="llm_call",
-            name="finalize_answer",
+            name="synthesis.finalize",
             input_data={"draft_length": len(draft)},
             output_data=final_answer,
-            meta=meta,
+            meta={
+                "model": meta.get("model", model),
+                "tokens": meta.get("tokens"),
+            },
         )
         await db.commit()
 
-        # Final step
+        # Final step with canonical name
         await self._log_step(
             db,
             kind="final",
-            name="complete",
+            name="final.answer",
             input_data={"query": query},
             output_data=final_answer,
             state_snapshot=state.model_dump(),

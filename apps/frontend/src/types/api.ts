@@ -38,6 +38,8 @@ export interface RunStep {
   index: number;
   kind: "llm_call" | "tool_call" | "state_update" | "final";
   name: string;
+  status: "ok" | "error" | "skipped";
+  error: StepError | null;
   input_preview: string | null;
   output_preview: string | null;
   state_snapshot: Record<string, unknown> | null;
@@ -47,9 +49,17 @@ export interface RunStep {
   started_at: string | null;
   finished_at: string | null;
   created_at: string;
+  phase: string | null;
+  duration_ms: number | null;
   feedback_count: number;
   avg_score: number | null;
   feedbacks?: Feedback[];
+}
+
+export interface StepError {
+  type: string;
+  message: string;
+  details?: Record<string, unknown>;
 }
 
 export interface AugmentedRun {
@@ -65,8 +75,17 @@ export interface AugmentedRun {
   summaries: {
     step_summaries: Record<string, string>;
     run_summary: string;
+    step_normalized?: Record<string, StepNormalized>;
   };
   created_at: string;
+}
+
+export interface StepNormalized {
+  canonical_name: string;
+  phase: string;
+  is_error: boolean;
+  tokens_total?: number;
+  duration_ms?: number;
 }
 
 export interface Feedback {

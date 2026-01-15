@@ -2,9 +2,10 @@ import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import api from "../lib/api";
 import type { AgentRunDetail, RunStep, FeedbackCreate } from "../types/api";
-import { format, formatDistanceToNow } from "date-fns";
+import { format } from "date-fns";
 import clsx from "clsx";
 import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import {
   ArrowLeft,
   CheckCircle,
@@ -20,6 +21,8 @@ import {
   ChevronDown,
   ChevronUp,
   X,
+  AlertCircle,
+  SkipForward,
 } from "lucide-react";
 
 const statusConfig = {
@@ -42,6 +45,24 @@ const kindConfig = {
     label: "State",
   },
   final: { icon: Flag, color: "bg-orange-100 text-orange-800", label: "Final" },
+};
+
+const stepStatusConfig = {
+  ok: { icon: CheckCircle, color: "text-green-600", label: "OK" },
+  error: { icon: AlertCircle, color: "text-red-600", label: "Error" },
+  skipped: { icon: SkipForward, color: "text-gray-400", label: "Skipped" },
+};
+
+// Helper to format step name for display
+const formatStepName = (name: string): { phase: string; action: string } => {
+  const parts = name.split(".");
+  if (parts.length >= 2) {
+    return {
+      phase: parts[0].charAt(0).toUpperCase() + parts[0].slice(1),
+      action: parts.slice(1).map(p => p.replace(/_/g, " ")).join(" / "),
+    };
+  }
+  return { phase: "", action: name };
 };
 
 const FEEDBACK_LABELS = [
@@ -148,32 +169,71 @@ export default function RunDetail() {
     const Icon = config.icon;
     const isExpanded = expandedStep === step.id;
     const showFeedback = showFeedbackFor === step.id;
+    const stepStatus = stepStatusConfig[step.status || "ok"];
+    const StatusIcon = stepStatus.icon;
+    const formattedName = formatStepName(step.name);
 
     return (
       <div className="relative pl-8 pb-6">
         {/* Timeline line */}
         <div className="absolute left-3 top-0 bottom-0 w-0.5 bg-gray-200" />
 
-        {/* Timeline dot */}
+        {/* Timeline dot - show error color if step has error */}
         <div
           className={clsx(
             "absolute left-0 w-6 h-6 rounded-full flex items-center justify-center",
-            config.color
+            step.status === "error" ? "bg-red-100 text-red-800" : config.color
           )}
         >
           <Icon className="h-3 w-3" />
         </div>
 
-        <div className="card p-4 ml-4">
+        <div className={clsx(
+          "card p-4 ml-4",
+          step.status === "error" && "border-red-200 bg-red-50"
+        )}>
           <div className="flex items-start justify-between">
             <div className="flex-1">
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
                 <span className={clsx("badge", config.color)}>
                   {config.label}
                 </span>
-                <span className="font-medium text-gray-900">{step.name}</span>
+                {/* Display formatted step name */}
+                {formattedName.phase && (
+                  <span className="text-xs text-gray-500 font-medium">
+                    {formattedName.phase} /
+                  </span>
+                )}
+                <span className="font-medium text-gray-900">
+                  {formattedName.action || step.name}
+                </span>
                 <span className="text-xs text-gray-500">#{step.index + 1}</span>
+                {/* Status badge */}
+                {step.status && step.status !== "ok" && (
+                  <span className={clsx("flex items-center gap-1 text-xs", stepStatus.color)}>
+                    <StatusIcon className="h-3 w-3" />
+                    {stepStatus.label}
+                  </span>
+                )}
+                {/* Duration badge */}
+                {step.duration_ms != null && step.duration_ms > 0 && (
+                  <span className="text-xs bg-gray-100 px-1.5 py-0.5 rounded text-gray-600">
+                    {step.duration_ms < 1000
+                      ? `${step.duration_ms}ms`
+                      : `${(step.duration_ms / 1000).toFixed(1)}s`}
+                  </span>
+                )}
               </div>
+
+              {/* Error message */}
+              {step.error && (
+                <div className="mt-2 p-2 bg-red-100 border border-red-200 rounded text-sm">
+                  <span className="font-medium text-red-800">
+                    {step.error.type}:
+                  </span>{" "}
+                  <span className="text-red-700">{step.error.message}</span>
+                </div>
+              )}
 
               {step.input_preview && (
                 <div className="mt-2">
@@ -192,21 +252,23 @@ export default function RunDetail() {
                     Output:
                   </span>
                   <div className="text-sm text-gray-700 prose prose-sm max-w-xl line-clamp-3">
-                    <ReactMarkdown>{step.output_preview}</ReactMarkdown>
+                    <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                      {step.output_preview}
+                    </ReactMarkdown>
                   </div>
                 </div>
               )}
 
               {step.meta && (
                 <div className="mt-2 flex gap-2">
-                  {step.meta.model && (
+                  {"model" in step.meta && step.meta.model != null && (
                     <span className="text-xs bg-gray-100 px-2 py-0.5 rounded">
-                      {step.meta.model as string}
+                      {`${step.meta.model}`}
                     </span>
                   )}
-                  {step.meta.tokens && (
+                  {"tokens" in step.meta && step.meta.tokens != null && (
                     <span className="text-xs bg-gray-100 px-2 py-0.5 rounded">
-                      {step.meta.tokens as number} tokens
+                      {`${step.meta.tokens} tokens`}
                     </span>
                   )}
                 </div>
@@ -245,6 +307,17 @@ export default function RunDetail() {
           {/* Expanded details */}
           {isExpanded && (
             <div className="mt-4 pt-4 border-t border-gray-200 space-y-4">
+              {/* Full error details if present */}
+              {step.error?.details && (
+                <div>
+                  <span className="text-xs font-medium text-red-600">
+                    Error Details:
+                  </span>
+                  <pre className="mt-1 p-2 bg-red-50 border border-red-200 rounded text-xs overflow-auto max-h-64 text-red-800">
+                    {JSON.stringify(step.error.details, null, 2)}
+                  </pre>
+                </div>
+              )}
               {step.state_snapshot && (
                 <div>
                   <span className="text-xs font-medium text-gray-500">
@@ -365,7 +438,9 @@ export default function RunDetail() {
             <span className="text-xs font-medium text-gray-500">Output:</span>
             <div className="text-sm text-gray-900 mt-1 prose prose-sm max-w-none">
               {run.output_preview ? (
-                <ReactMarkdown>{run.output_preview}</ReactMarkdown>
+                <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                  {run.output_preview}
+                </ReactMarkdown>
               ) : (
                 "-"
               )}
